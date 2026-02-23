@@ -10,7 +10,7 @@ export function Sidebar({ activeTab, setActiveTab }: SidebarProps) {
 		{ id: "dashboard", icon: Home, label: "Dashboard" },
 		{ id: "register", icon: PlusCircle, label: "Register Cattle" },
 		{ id: "history", icon: ClipboardList, label: "Scan History" },
-		{ id: "settings", icon: Settings, label: "Settings" },
+		// { id: "settings", icon: Settings, label: "Settings" },
 	];
 
 	return (

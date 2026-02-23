@@ -22,6 +22,7 @@ SocketIoClient socket;
 
 // State Variables
 bool writeMode = false;
+String targetWriteUid = "";
 String dataToWrite = "";
 unsigned long lastReadTime = 0;
 
@@ -77,10 +78,11 @@ void loop() {
   nfc.setPassiveActivationRetries(0x02);
 
   uint8_t success;
-  uint8_t uid[] = { 0, 0, 0, 0, 0, 0, 0 };
+  uint8_t uid[7] = { 0, 0, 0, 0, 0, 0, 0 };
   uint8_t uidLength;
 
-  success = nfc.readPassiveTargetID(PN532_MIFARE_ISO14443A, uid, &uidLength);
+  // Executed in loop() without delay() to prevent WDT resets
+  success = nfc.readPassiveTargetID(PN532_MIFARE_ISO14443A, uid, &uidLength, 50);
 
   if (success) {
     Serial.println("Card Detected!");
@@ -96,7 +98,15 @@ void loop() {
     formattedUid.toUpperCase();
 
     if (writeMode) {
-        handleWrite(uid, uidLength);
+        if (targetWriteUid != "" && formattedUid != targetWriteUid) {
+            Serial.println("UID Mismatch! Expected: " + targetWriteUid + ", Got: " + formattedUid);
+            socket.emit("nfc:write_error", "\"UID Mismatch\"");
+            writeMode = false;
+            targetWriteUid = "";
+            dataToWrite = "";
+        } else {
+            handleWrite(uid, uidLength);
+        }
     } else {
         handleRead(formattedUid, uid, uidLength);
     }
@@ -110,80 +120,204 @@ void handleRead(String uidStr, uint8_t* uid, uint8_t uidLength) {
     Serial.print("Reading Card: "); Serial.println(uidStr);
 
     String cardData = "";
-    uint8_t keyDefault[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
-    uint8_t keyNDEF[6] = { 0xD3, 0xF7, 0xD3, 0xF7, 0xD3, 0xF7 };
 
-    int blockNum = 4;
-    bool stopReading = false;
-    uint8_t ndefMsg[768] = {0};
-    int bytesRead = 0;
+    if (uidLength == 7) {
+        uint8_t pageData[4];
+        if (nfc.ntag2xx_ReadPage(4, pageData)) {
+            uint8_t offset = 0;
+            while(offset < 4 && pageData[offset] != 0x03) {
+                offset++;
+            }
 
-    while (blockNum < 64 && !stopReading) {
-        if ((blockNum + 1) % 4 == 0) {
+            if (offset < 4) {
+                uint8_t ndefLength;
+                uint8_t bytesRead = 0;
+                uint8_t currentPage;
+                uint8_t pageOffset;
+
+                if (offset + 1 < 4) {
+                    ndefLength = pageData[offset + 1];
+                    currentPage = 4;
+                    pageOffset = offset + 2;
+                } else {
+                    uint8_t temp[4];
+                    nfc.ntag2xx_ReadPage(5, temp);
+                    ndefLength = temp[0];
+                    currentPage = 5;
+                    pageOffset = 1;
+                }
+
+                if (ndefLength > 0 && ndefLength != 0xFF) {
+                    uint8_t* ndefBuffer = (uint8_t*)malloc(ndefLength);
+                    if (ndefBuffer != NULL) {
+                        while (bytesRead < ndefLength) {
+                            uint8_t tempPage[4];
+                            if (currentPage == 4) {
+                                for(uint8_t i = pageOffset; i < 4 && bytesRead < ndefLength; i++) {
+                                    ndefBuffer[bytesRead++] = pageData[i];
+                                }
+                                pageOffset = 0;
+                                currentPage++;
+                            } else {
+                                if(nfc.ntag2xx_ReadPage(currentPage, tempPage)) {
+                                    for(uint8_t i = pageOffset; i < 4 && bytesRead < ndefLength; i++) {
+                                        ndefBuffer[bytesRead++] = tempPage[i];
+                                    }
+                                    pageOffset = 0;
+                                    currentPage++;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (bytesRead >= 5 && ndefBuffer[0] == 0xD1 && ndefBuffer[3] == 0x54) {
+                            uint8_t payloadLength = ndefBuffer[2];
+                            uint8_t statusByte = ndefBuffer[4];
+                            uint8_t langLength = statusByte & 0x3F;
+
+                            uint8_t textStart = 5 + langLength;
+                            int textLength = payloadLength - langLength - 1;
+
+                            if (textLength > 0 && textStart + textLength <= bytesRead) {
+                                for(int i = 0; i < textLength; i++) {
+                                    cardData += (char)ndefBuffer[textStart + i];
+                                }
+                            }
+                        }
+                        free(ndefBuffer);
+                    }
+                }
+            }
+        }
+    } else if (uidLength == 4) {
+        // Mifare Classic 1K logic
+        uint8_t keyDefault[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+        uint8_t keyNDEF[6] = { 0xD3, 0xF7, 0xD3, 0xF7, 0xD3, 0xF7 };
+
+        int blockNum = 4;
+        uint8_t ndefMsg[768] = {0};
+        int bytesRead = 0;
+        int expectedTotalBytes = 768;
+        bool foundNdefTlv = false;
+
+        while (blockNum < 64 && bytesRead < expectedTotalBytes && bytesRead < 768) {
+            if ((blockNum + 1) % 4 == 0) {
+                blockNum++;
+                continue;
+            }
+
+            if (blockNum % 4 == 0 || blockNum == 4) {
+                bool auth = nfc.mifareclassic_AuthenticateBlock(uid, uidLength, blockNum, 0, keyDefault);
+                if (!auth) {
+                    uint8_t uidRetry[7]; uint8_t uidLenRetry;
+                    nfc.readPassiveTargetID(PN532_MIFARE_ISO14443A, uidRetry, &uidLenRetry, 100);
+                    auth = nfc.mifareclassic_AuthenticateBlock(uid, uidLength, blockNum, 0, keyNDEF);
+                }
+                if (!auth) break;
+            }
+
+            uint8_t data[16];
+            if (nfc.mifareclassic_ReadDataBlock(blockNum, data)) {
+                for(int i=0; i<16; i++) {
+                    if (bytesRead < 768) ndefMsg[bytesRead++] = data[i];
+                }
+
+                if (!foundNdefTlv && bytesRead >= 16) {
+                    int tempIdx = 0;
+                    while (tempIdx < bytesRead - 4) {
+                        if (ndefMsg[tempIdx] == 0x00) {
+                            tempIdx++;
+                        } else if (ndefMsg[tempIdx] == 0x03) {
+                            tempIdx++;
+                            int len = ndefMsg[tempIdx++];
+                            if (len == 0xFF) {
+                                len = (ndefMsg[tempIdx] << 8) | ndefMsg[tempIdx+1];
+                                tempIdx += 2;
+                            }
+                            expectedTotalBytes = tempIdx + len + 1; // +1 for 0xFE terminator
+                            foundNdefTlv = true;
+                            break;
+                        } else if (ndefMsg[tempIdx] == 0xFE) {
+                            expectedTotalBytes = tempIdx + 1;
+                            foundNdefTlv = true;
+                            break;
+                        } else {
+                            tempIdx++;
+                            int len = ndefMsg[tempIdx++];
+                            if (len == 0xFF) {
+                                len = (ndefMsg[tempIdx] << 8) | ndefMsg[tempIdx+1];
+                                tempIdx += 2;
+                            }
+                            tempIdx += len;
+                        }
+                    }
+                }
+            } else {
+                break; // Read failed
+            }
             blockNum++;
-            continue;
         }
 
-        if (blockNum % 4 == 0 || blockNum == 4) {
-            bool auth = nfc.mifareclassic_AuthenticateBlock(uid, uidLength, blockNum, 0, keyDefault);
-            if (!auth) {
-                uint8_t uidRetry[7]; uint8_t uidLenRetry;
-                nfc.readPassiveTargetID(PN532_MIFARE_ISO14443A, uidRetry, &uidLenRetry, 100);
-                auth = nfc.mifareclassic_AuthenticateBlock(uid, uidLength, blockNum, 0, keyNDEF);
-            }
-            if (!auth) break;
-        }
+        // Parse the NDEF message text
+        int idx = 0;
+        while (idx < bytesRead) {
+            if (ndefMsg[idx] == 0x00) {
+                idx++;
+            } else if (ndefMsg[idx] == 0x03) {
+                idx++;
+                int ndefLen = ndefMsg[idx++];
+                if (ndefLen == 0xFF) {
+                    if (idx + 1 >= bytesRead) break;
+                    ndefLen = (ndefMsg[idx] << 8) | ndefMsg[idx+1];
+                    idx += 2;
+                }
 
-        uint8_t data[16];
-        if (nfc.mifareclassic_ReadDataBlock(blockNum, data)) {
-            for(int i=0; i<16 && !stopReading; i++) {
-                ndefMsg[bytesRead++] = data[i];
-                if (data[i] == 0xFE && bytesRead > 2) stopReading = true;
-            }
-        } else {
-            break; // Read failed
-        }
-        blockNum++;
-    }
+                if (idx >= bytesRead) break;
+                uint8_t recordHeader = ndefMsg[idx++];
+                uint8_t typeLen = ndefMsg[idx++];
 
-    if (bytesRead > 0 && ndefMsg[0] == 0x03) {
-        int idx = 1;
-        int ndefLen = ndefMsg[idx++];
-        if (ndefLen == 0xFF) {
-            ndefLen = (ndefMsg[idx] << 8) | ndefMsg[idx+1];
-            idx += 2;
-        }
+                int payloadLen = 0;
+                bool isShortRecord = (recordHeader & 0x10) != 0;
+                if (isShortRecord) {
+                    if (idx >= bytesRead) break;
+                    payloadLen = ndefMsg[idx++];
+                } else {
+                    if (idx + 3 >= bytesRead) break;
+                    payloadLen = (ndefMsg[idx] << 24) | (ndefMsg[idx+1] << 16) | (ndefMsg[idx+2] << 8) | ndefMsg[idx+3];
+                    idx += 4;
+                }
 
-        uint8_t recordHeader = ndefMsg[idx++];
-        uint8_t typeLen = ndefMsg[idx++];
+                if (idx >= bytesRead) break;
+                uint8_t type = ndefMsg[idx++];
+                if (type == 0x54) { // 'T'
+                    if (idx >= bytesRead) break;
+                    uint8_t statusByte = ndefMsg[idx++];
+                    uint8_t langLen = statusByte & 0x3F;
+                    idx += langLen;
 
-        int payloadLen = 0;
-        bool isShortRecord = (recordHeader & 0x10) != 0;
-
-        if (isShortRecord) {
-            payloadLen = ndefMsg[idx++];
-        } else {
-            payloadLen = (ndefMsg[idx] << 24) | (ndefMsg[idx+1] << 16) | (ndefMsg[idx+2] << 8) | ndefMsg[idx+3];
-            idx += 4;
-        }
-
-        uint8_t type = ndefMsg[idx++];
-        if (type == 'T') {
-            uint8_t statusByte = ndefMsg[idx++];
-            uint8_t langLen = statusByte & 0x3F;
-            idx += langLen; // skip language code
-
-            int textLen = payloadLen - langLen - 1;
-            for (int i=0; i<textLen && idx < bytesRead; i++) {
-                cardData += (char)ndefMsg[idx++];
+                    int textLen = payloadLen - langLen - 1;
+                    for (int i=0; i<textLen && idx < bytesRead; i++) {
+                        cardData += (char)ndefMsg[idx++];
+                    }
+                }
+                break; // Only parse first record for now
+            } else if (ndefMsg[idx] == 0xFE) {
+                break;
+            } else {
+                idx++;
+                if (idx >= bytesRead) break;
+                int len = ndefMsg[idx++];
+                if (len == 0xFF) {
+                    if (idx + 1 >= bytesRead) break;
+                    len = (ndefMsg[idx] << 8) | ndefMsg[idx+1];
+                    idx += 2;
+                }
+                idx += len;
             }
         }
     } else {
-        // Fallback classic string
-        for(int i=0; i<bytesRead; i++) {
-            if (ndefMsg[i] == 0x00 || ndefMsg[i] == 0xFE) break;
-            cardData += (char)ndefMsg[i];
-        }
+        Serial.println("Unsupported UID length.");
     }
 
     if (cardData.length() == 0) cardData = "{}";
@@ -201,15 +335,12 @@ void handleRead(String uidStr, uint8_t* uid, uint8_t uidLength) {
 
 void handleWrite(uint8_t* uid, uint8_t uidLength) {
     Serial.println("Writing to Card...");
-    Serial.println("Payload: " + dataToWrite);
 
     if (uidLength != 4) {
         Serial.println("Only Mifare Classic Supported for Write (4 byte UID)");
         return;
     }
 
-    // We need to write 'dataToWrite' across blocks 4, 5, 6...
-    // 1. Authenticate Sector 1
     uint8_t keyDefault[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
     uint8_t keyNDEF[6] = { 0xD3, 0xF7, 0xD3, 0xF7, 0xD3, 0xF7 };
 
@@ -230,20 +361,19 @@ void handleWrite(uint8_t* uid, uint8_t uidLength) {
         int textLen = dataToWrite.length();
         int payloadLen = textLen + 3; // 1 byte status + 2 bytes for 'en'
 
-        // Max NDEF space on 1K is 716 bytes.
         if (payloadLen > 700) {
             Serial.println("Payload too large for 1K card!");
             return;
         }
 
-        bool isShortRecord = payloadLen < 255;
+        bool isShortRecord = payloadLen <= 255;
         int ndefLen = isShortRecord ? (payloadLen + 4) : (payloadLen + 7);
         bool isShortTlv = ndefLen < 255;
         int tlvHeaderLen = isShortTlv ? 2 : 4;
 
         int totalBytes = tlvHeaderLen + ndefLen + 1; // +1 for 0xFE
 
-        uint8_t ndefMsg[768] = {0}; // safe max for 1K
+        uint8_t ndefMsg[768] = {0};
         int idx = 0;
 
         ndefMsg[idx++] = 0x03; // NDEF Message TLV
@@ -261,8 +391,8 @@ void handleWrite(uint8_t* uid, uint8_t uidLength) {
         if (isShortRecord) {
             ndefMsg[idx++] = (uint8_t)payloadLen;
         } else {
-            ndefMsg[idx++] = 0x00;
-            ndefMsg[idx++] = 0x00;
+            ndefMsg[idx++] = (payloadLen >> 24) & 0xFF;
+            ndefMsg[idx++] = (payloadLen >> 16) & 0xFF;
             ndefMsg[idx++] = (payloadLen >> 8) & 0xFF;
             ndefMsg[idx++] = payloadLen & 0xFF;
         }
@@ -282,13 +412,11 @@ void handleWrite(uint8_t* uid, uint8_t uidLength) {
         int byteOffset = 0;
 
         while (byteOffset < totalBytes && blockNum < 64) {
-            // Check if it's a sector trailer
             if ((blockNum + 1) % 4 == 0) {
                 blockNum++;
                 continue;
             }
 
-            // Authenticate sector
             if (blockNum % 4 == 0 || blockNum == 4) {
                 bool auth = nfc.mifareclassic_AuthenticateBlock(uid, uidLength, blockNum, 0, keyDefault);
                 if (!auth) {
@@ -319,8 +447,6 @@ void handleWrite(uint8_t* uid, uint8_t uidLength) {
 
         Serial.println("Write Success!");
         socket.emit("nfc:write_success", "\"true\"");
-
-        // Reset state
         writeMode = false;
         dataToWrite = "";
 
@@ -353,7 +479,16 @@ void onWriteCommand(const char * payload, size_t length) {
     // Unescape quotes if needed ( \" -> " )
     p.replace("\\\"", "\"");
 
-    dataToWrite = p;
+    // We can parse uid|payload
+    int splitIdx = p.indexOf('|');
+    if (splitIdx != -1) {
+        targetWriteUid = p.substring(0, splitIdx);
+        dataToWrite = p.substring(splitIdx + 1);
+    } else {
+        targetWriteUid = "";
+        dataToWrite = p;
+    }
+
     writeMode = true;
-    Serial.println("Entered WRITE MODE. Waiting for tag...");
+    Serial.println("Entered WRITE MODE. Waiting for exact tag " + targetWriteUid + "...");
 }

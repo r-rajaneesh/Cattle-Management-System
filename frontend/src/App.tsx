@@ -4,6 +4,8 @@ import { useEffect, useState } from "react";
 import { io } from "socket.io-client";
 import { CattleCard } from "./components/CattleCard";
 import { CattleDetail } from "./components/CattleDetail";
+import { ConfirmModal } from "./components/ConfirmModal";
+import { ConflictModal } from "./components/ConflictModal";
 import { RegisterModal } from "./components/RegisterModal";
 import { Sidebar } from "./components/Sidebar";
 import { ToastContainer, ToastType } from "./components/Toast";
@@ -22,7 +24,18 @@ function App() {
 	const [registerOpen, setRegisterOpen] = useState(false);
 	const [editModalData, setEditModalData] = useState<Cattle | null>(null);
 	const [isWriting, setIsWriting] = useState(false);
+	const [writeOnlyMode, setWriteOnlyMode] = useState(false);
 	const [toast, setToast] = useState<{ message: string; type: ToastType } | null>(null);
+	const [conflictData, setConflictData] = useState<{ uid: string; mongoData: Cattle; cardData: any } | null>(null);
+	const [confirmModalData, setConfirmModalData] = useState<{
+		title: string;
+		message: string;
+		confirmText?: string;
+		cancelText?: string;
+		onConfirm: () => void;
+		onCancel: () => void;
+		type?: "danger" | "info";
+	} | null>(null);
 
 	const showToast = (message: string, type: ToastType = "info") => {
 		setToast({ message, type });
@@ -50,22 +63,93 @@ function App() {
 			// Maybe just show the card.
 		});
 
+		socket.on("cattle:conflict", (data) => {
+			console.log("Conflict detected:", data);
+			setConflictData(data);
+		});
+
 		socket.on("cattle:unknown", (data: { uid: string }) => {
 			console.log("Unknown Tag:", data.uid);
 			setScannedUid(data.uid);
 			setCurrentCattle(null);
-			// Prompt to register?
-			const doRegister = window.confirm(`Unknown Tag ${data.uid} detected. Register?`);
-			if (doRegister) {
-				setRegisterOpen(true);
-			}
+
+			setConfirmModalData({
+				title: "Unknown Tag Detected",
+				message: `Unknown Tag ${data.uid} detected. Would you like to register it?`,
+				confirmText: "Register",
+				onConfirm: () => {
+					setRegisterOpen(true);
+					setConfirmModalData(null);
+				},
+				onCancel: () => setConfirmModalData(null),
+				type: "info",
+			});
+		});
+
+		socket.on("cattle:unknown_with_data", (data: { uid: string; cardData: any }) => {
+			console.log("Unknown Tag with foreign data:", data.uid);
+			setScannedUid(data.uid);
+			setCurrentCattle(null);
+
+			setConfirmModalData({
+				title: "Unknown Tag Contains Data",
+				message: `Tag ${data.uid} is not in your database, but it contains cattle data (ID: ${data.cardData.id}, Name: ${data.cardData.n}). Would you like to import this profile into your database, or erase the card to use it for something else?`,
+				confirmText: "Import Data",
+				cancelText: "Erase Card",
+				onConfirm: () => {
+					// Register into the DB
+					socket.emit("cattle:register", {
+						uid: data.uid,
+						internalId: data.cardData.id,
+						name: data.cardData.n,
+						status: data.cardData.s || "Healthy",
+						age: data.cardData.a || 0,
+						weight: data.cardData.w || 0,
+						breed: data.cardData.b || "",
+						dob: data.cardData.dob ? new Date(data.cardData.dob) : new Date(),
+						medications: data.cardData.medications || [],
+						healthCheckups: data.cardData.healthCheckups || [],
+					});
+					setConfirmModalData(null);
+					showToast("Data imported successfully!", "success");
+				},
+				onCancel: () => {
+					// Erase the tag by triggering a write of empty data
+					setIsWriting(true);
+					setWriteOnlyMode(true);
+					setRegisterOpen(true);
+					socket.emit("nfc:write_request", { uid: data.uid, cardData: "" });
+					setConfirmModalData(null);
+				},
+				type: "info",
+			});
 		});
 
 		socket.on("nfc:write_success", () => {
 			showToast("Successfully wrote to NFC Card!", "success");
 			setIsWriting(false);
 			setRegisterOpen(false);
+			setWriteOnlyMode(false);
 			setEditModalData(null);
+		});
+
+		socket.on("nfc:write_error", (errorMsg: string) => {
+			if (errorMsg === "UID Mismatch") {
+				setConfirmModalData({
+					title: "Wrong Card Detected",
+					message:
+						"The tapped card's UID does not match the cattle you initiated the write process for. Please scan the correct card.",
+					confirmText: "Okay",
+					onConfirm: () => setConfirmModalData(null),
+					onCancel: () => setConfirmModalData(null),
+					type: "danger",
+				});
+			} else {
+				showToast(`Write Failed: ${errorMsg}`, "error");
+			}
+			setIsWriting(false);
+			setRegisterOpen(false);
+			setWriteOnlyMode(false);
 		});
 
 		socket.on("cattle:deleted", (data: { uid: string }) => {
@@ -95,9 +179,12 @@ function App() {
 			socket.off("disconnect");
 			socket.off("cattle:data");
 			socket.off("cattle:unknown");
+			socket.off("cattle:unknown_with_data");
 			socket.off("nfc:write_success");
+			socket.off("nfc:write_error");
 			socket.off("cattle:updated");
 			socket.off("cattle:deleted");
+			socket.off("cattle:conflict");
 		};
 	}, [currentCattle]);
 
@@ -113,12 +200,78 @@ function App() {
 		// 1. Save to Backend
 		socket.emit("cattle:register", cattleData);
 
-		// 2. Write to Card
 		// Compact data for card using a simple text format suitable for NDEF Text Record
-		const cardPayload = `ID:${data.internalId},Name:${data.name}`;
+		const parts = [
+			`ID:${data.internalId || ""}`,
+			`Name:${data.name || ""}`,
+			`Age:${data.age || ""}`,
+			`Breed:${data.breed || ""}`,
+			`Weight:${data.weight || ""}`,
+			`Status:${data.status || ""}`,
+		];
+
+		const medsStr = (data.medications || []).map((m: any) => `${m.name}(${m.date})`).join("|");
+		if (medsStr) parts.push(`Meds:${medsStr}`);
+
+		const checksStr = (data.healthCheckups || []).map((c: any) => `${c.date}:${c.result}`).join("|");
+		if (checksStr) parts.push(`Checks:${checksStr}`);
+
+		const cardPayload = parts.join(",");
 
 		setIsWriting(true);
+		setWriteOnlyMode(false);
 		socket.emit("nfc:write_request", { uid: finalUid, cardData: cardPayload });
+	};
+
+	const handleConflictResolution = (resolution: "mongo" | "card") => {
+		if (!conflictData) return;
+
+		let mergedData: any = {};
+		if (resolution === "mongo") {
+			mergedData = conflictData.mongoData;
+			// Write DB data to NFC card
+			const data = conflictData.mongoData;
+			const parts = [
+				`ID:${data.internalId || ""}`,
+				`Name:${data.name || ""}`,
+				`Age:${data.age || ""}`,
+				`Breed:${data.breed || ""}`,
+				`Weight:${data.weight || ""}`,
+				`Status:${data.status || ""}`,
+			];
+
+			const medsStr = (data.medications || []).map((m: any) => `${m.name}(${m.date})`).join("|");
+			if (medsStr) parts.push(`Meds:${medsStr}`);
+
+			const checksStr = (data.healthCheckups || []).map((c: any) => `${c.date}:${c.result}`).join("|");
+			if (checksStr) parts.push(`Checks:${checksStr}`);
+
+			const cardPayload = parts.join(",");
+
+			// Show the "Writing..." UI
+			setIsWriting(true);
+			setWriteOnlyMode(true);
+			setRegisterOpen(true);
+			// We can reuse the register modal to show the spinning "Writing" state
+			// because it inherently renders UI instructions when isWriting=true
+
+			socket.emit("nfc:write_request", { uid: conflictData.uid, cardData: cardPayload });
+		} else {
+			// Card resolution -> update DB
+			mergedData = {
+				internalId: conflictData.cardData.id,
+				name: conflictData.cardData.n,
+				age: conflictData.cardData.a,
+				weight: conflictData.cardData.w,
+				breed: conflictData.cardData.b,
+				status: conflictData.cardData.s,
+				medications: conflictData.cardData.medications,
+				healthCheckups: conflictData.cardData.healthCheckups,
+			};
+		}
+
+		socket.emit("cattle:resolve_conflict", { uid: conflictData.uid, resolution, mergedData });
+		setConflictData(null);
 	};
 
 	return (
@@ -128,6 +281,7 @@ function App() {
 				setActiveTab={(tab) => {
 					if (tab === "register") {
 						setEditModalData(null);
+						setWriteOnlyMode(false);
 						setRegisterOpen(true);
 					} else {
 						setActiveTab(tab);
@@ -228,9 +382,17 @@ function App() {
 									setRegisterOpen(true);
 								},
 								onDelete: () => {
-									if (window.confirm("Are you sure you want to delete this cattle record?")) {
-										socket.emit("cattle:delete", currentCattle?.uid);
-									}
+									setConfirmModalData({
+										title: "Delete Cattle Record",
+										message: "Are you sure you want to delete this cattle record? This action cannot be undone.",
+										confirmText: "Delete",
+										onConfirm: () => {
+											socket.emit("cattle:delete", currentCattle?.uid);
+											setConfirmModalData(null);
+										},
+										onCancel: () => setConfirmModalData(null),
+										type: "danger",
+									});
 								},
 							} as any
 						}
@@ -244,13 +406,34 @@ function App() {
 					onClose={() => {
 						setRegisterOpen(false);
 						setEditModalData(null);
+						setWriteOnlyMode(false);
 					}}
 					onRegister={handleRegister}
 					isWriting={isWriting}
 					activeUid={editModalData?.uid || scannedUid}
 					initialData={editModalData || undefined}
+					writeOnlyMode={writeOnlyMode}
 				/>
 			)}
+
+			{conflictData && (
+				<ConflictModal
+					mongoData={conflictData.mongoData}
+					cardData={conflictData.cardData}
+					onResolve={handleConflictResolution}
+					onClose={() => setConflictData(null)}
+				/>
+			)}
+
+			<ConfirmModal
+				isOpen={!!confirmModalData}
+				title={confirmModalData?.title || ""}
+				message={confirmModalData?.message || ""}
+				confirmText={confirmModalData?.confirmText}
+				onConfirm={confirmModalData?.onConfirm || (() => {})}
+				onCancel={confirmModalData?.onCancel || (() => {})}
+				type={confirmModalData?.type}
+			/>
 
 			<ToastContainer
 				toast={toast}

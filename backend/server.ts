@@ -155,32 +155,37 @@ io.on("connection", async (socket) => {
 					changed = true;
 				}
 
-				if (changed) {
-					await cattle.save();
-					console.log(`Synced DB with card data for cattle: ${cattle.name}`);
+				if (Object.keys(cardData).length === 0) {
+					if (cattle.internalId || cattle.name || cattle.breed || cattle.weight || cattle.age) {
+						changed = true;
+					}
 				}
 
-				// Broadcast to all connected clients (Frontend)
-				io.emit("cattle:data", cattle);
+				if (changed) {
+					console.log(`Data conflict detected for cattle: ${cattle.name}`);
+					// Instead of auto-saving, we emit a conflict event to ask the user
+					// We don't save the modified 'cattle' object to DB yet.
+
+					// Send the original DB state, not the newly modified 'cattle' object
+					const originalDbCattle = await getCattleByUid(cleanUid);
+
+					io.emit("cattle:conflict", {
+						uid: cleanUid,
+						mongoData: originalDbCattle,
+						cardData: cardData,
+					});
+				} else {
+					// If no changes, or just identical data, broadcast as normal
+					io.emit("cattle:data", cattle);
+				}
 			} else {
 				// We don't have this cattle in the DB.
-				// If the card has valid data (e.g. at least an ID and a Name), we could auto-register it.
-				// Otherwise, emit unknown as before.
 				if (cardData.id && cardData.n) {
-					console.log(`Auto-registering unknown cattle from card data: ${cardData.n}`);
-					cattle = await createCattle({
+					console.log(`Unknown tag with data found: ${cardData.n}. Prompting user to import or erase.`);
+					io.emit("cattle:unknown_with_data", {
 						uid: cleanUid,
-						internalId: cardData.id,
-						name: cardData.n,
-						status: cardData.s || "Healthy",
-						age: cardData.a,
-						weight: cardData.w,
-						breed: cardData.b,
-						dob: cardData.dob ? new Date(cardData.dob) : new Date(),
-						medications: cardData.medications || [],
-						healthCheckups: cardData.healthCheckups || [],
+						cardData: cardData,
 					});
-					io.emit("cattle:data", cattle);
 				} else {
 					console.log("Unknown Tag (no usable data on card)");
 					io.emit("cattle:unknown", { uid: cleanUid });
@@ -221,16 +226,20 @@ io.on("connection", async (socket) => {
 		console.log(`Request to write to card: ${data.uid}`);
 		console.log(`Data payload: ${data.cardData}`);
 
-		// Broadcast to ESP32 (assuming it's listening on 'nfc:write')
-		// We send the raw string to be written to the block(s)
-		io.emit("nfc:write", data.cardData);
+		// Broadcast to ESP32: we now send the UID and payload separated by a pipe
+		io.emit("nfc:write", `${data.uid}|${data.cardData}`);
 	});
 
 	// Event: ESP32 confirms write success
 	socket.on("nfc:write_success", (status: string) => {
 		console.log("ESP32 confirmed write successful:", status);
-		// Broadcast to frontend
 		io.emit("nfc:write_success", status);
+	});
+
+	// Event: ESP32 reports a write error (e.g., UID mismatch)
+	socket.on("nfc:write_error", (errorMsg: string) => {
+		console.log("ESP32 reported write error:", errorMsg);
+		io.emit("nfc:write_error", errorMsg);
 	});
 
 	// Event: Frontend requests to delete a cattle record
@@ -242,6 +251,23 @@ io.on("connection", async (socket) => {
 			io.emit("cattle:deleted", { uid });
 		} catch (error) {
 			console.error("Deletion error:", error);
+		}
+	});
+
+	// Event: Frontend resolves a data conflict
+	socket.on("cattle:resolve_conflict", async (data: { uid: string; resolution: "mongo" | "card"; mergedData: any }) => {
+		try {
+			console.log(`Resolving conflict for ${data.uid} with preference: ${data.resolution}`);
+			let cattle = await getCattleByUid(data.uid);
+			if (cattle && data.mergedData) {
+				// Update DB with the resolved truth
+				Object.assign(cattle, data.mergedData);
+				await cattle.save();
+				io.emit("cattle:updated", cattle);
+				io.emit("cattle:data", cattle); // To trigger UI updates / scan view
+			}
+		} catch (error) {
+			console.error("Conflict resolution error:", error);
 		}
 	});
 
