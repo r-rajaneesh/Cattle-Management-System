@@ -14,8 +14,8 @@ const char* ssid = "Rajaneesh's A25";
 const char* password = "zq12wxce3";
 
 // Server Details
-// char host[] = "10.102.180.210"; // YOUR SERVER IP
-char host[] = "192.168.1.41"; // YOUR SERVER IP
+char host[] = "10.133.111.210"; // YOUR SERVER IP
+// char host[] = "192.168.1.41"; // YOUR SERVER IP
 int port = 3000;
 Adafruit_PN532 nfc(PN532_SCK, PN532_MISO, PN532_MOSI, PN532_SS);
 SocketIoClient socket;
