@@ -1,0 +1,35 @@
+@import "tailwindcss";
+
+:root {
+  --font-family: 'Inter', system-ui, -apple-system, sans-serif;
+}
+
+@theme {
+  --color-primary-600: #2563eb;
+  --color-primary-700: #1d4ed8;
+  /* Simplified utilitarian palette */
+  --color-danger: #dc2626;
+  --color-success: #16a34a;
+  --color-warning: #ca8a04;
+  --color-info: #0891b2;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-family);
+  background-color: #f8fafc;
+  color: #1e293b;
+}
+
+/* Simplistic UI components - no gradients */
+.bento-card {
+  @apply bg-white border-2 border-slate-200 rounded-none p-6 shadow-[4px_4px_0px_0px_rgba(0,0,0,0.1)] transition-all;
+}
+
+.bento-card:hover {
+  @apply shadow-[6px_6px_0px_0px_rgba(0,0,0,0.15)] translate-x-[-1px] translate-y-[-1px];
+}
+
+.btn-primary {
+  @apply bg-blue-600 text-white font-bold py-2 px-4 border-b-4 border-blue-800 rounded-none hover:bg-blue-500 hover:border-blue-700 active:border-b-0 active:translate-y-px;
+}

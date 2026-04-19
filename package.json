@@ -1,0 +1,15 @@
+{
+  "name": "cattle-management-system",
+  "version": "2.0.0",
+  "private": true,
+  "scripts": {
+    "dev:server": "cd apps/server && bun run dev",
+    "dev:frontend": "cd apps/frontend && bun run dev",
+    "dev": "bun x concurrently \"bun run dev:server\" \"bun run dev:frontend\"",
+    "install:all": "bun install && cd apps/server && bun install && cd ../frontend && bun install"
+  },
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ]
+}
